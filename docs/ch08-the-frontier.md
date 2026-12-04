@@ -46,6 +46,16 @@ One frame = a grid of tokens. A clip = many grids. Two problems:
      recent ones (like your BEV: full detail now, summary far back);
    - **keyframe selection + text narration:** pick frames, caption the gaps.
 
+**How temporal pooling is actually implemented (Qwen2-VL-style).** It is not a
+post-hoc average of two frames' tokens — it happens *inside the patch embedding*.
+The ViT's patch-embed conv gets a **temporal kernel of 2**: it consumes 2 frames at
+once and emits one token per spatial position per frame-pair. So a 336×336 frame
+pair (24×24 spatial grid) produces 576 tokens for *two* frames, not 1,152. The
+model learns a motion-aware merge (the conv sees both frames' pixels), which is
+strictly better than averaging two independently-encoded frames — and it halves the
+token count *before* the decoder ever sees them. The position axis `t` then counts
+*frame-pairs*, not frames.
+
 **Check:** temporal pooling 2:1 on a 30-second 24fps clip at 576 tokens/frame —
 how many tokens? → *720 frames → pool → 360 × 576 = 207k. You feel why
 keyframe selection exists.*
@@ -94,12 +104,26 @@ attention from the *text* query positions. Keep the top-k, drop the rest:
 ```python
 # inside the LLM, at layer ℓ (e.g. 30% of depth), during inference:
 k_vis = kv_cache[vision_positions].K      # [N_vis, D_kv]
-q_now = current_q[answer_query_positions] # text-side queries
+q_now = current_q[answer_query_positions] # text-side queries (the last token, mostly)
 score = (q_now @ k_vis.T).mean(dim=heads) # [N_vis]  "how much does the image matter here"
-keep  = topk(score, k)                    # e.g. keep 30% of vision tokens
+keep  = topk(score, k)                    # e.g. keep 40% of vision tokens
 # rebuild KV cache: remove dropped vision tokens' K,V from every layer
 # continue decoding: attention now skips them, forever
 ```
+
+**Read the mechanism precisely — three things matter.** (1) The score is attention
+from the *text* query (the token about to answer) onto each *vision* key — not image
+tokens looking at each other. (2) It is computed **once**, at layer ℓ, from the
+attention maps the model has *already built* by that depth. (3) The pruned tokens
+are removed from the KV cache for **all subsequent layers and every decode step** —
+this is a one-shot, permanent cut, which is why it's a *serving* optimization, not a
+training one.
+
+**The arithmetic (576-token image, 7 B-GQA, 128 KiB/token).** Keeping 40 % means
+`576 → 230` vision tokens. The image's resident KV drops from `576 × 128 KiB =
+72 MiB` to `230 × 128 KiB ≈ 28.8 MiB` — a **2.5× cut** in the image's KV tax. Since
+decode is bandwidth-bound on KV reads (Ch 9 §9.2), that is most of the "2–3× faster
+decode" claim: you read 2.5× less image KV per generated token.
 
 30–70% fewer vision tokens, ~<1% quality drop on standard benchmarks, 2–3× faster
 decode (less KV to read per token — pure bandwidth win, Ch 9). Variants: prune
@@ -235,6 +259,19 @@ frontier quality: use the native APIs. Say both, with the trade.
 and enable attention-based pruning (FastV-style) at ~layer ℓ keeping 40% — measured
 on *my* eval, because the right k is task-dependent." (Numbers + why + "measure it" =
 senior answer.)
+
+**Q: How does FastV actually prune, and what does it save?** — §8.4: at layer ℓ,
+score each vision token by attention from the *answer* query, keep top-k, and drop
+the rest from the KV cache for *all* later layers and decode steps. For a 576-token
+image at 128 KiB/token, keeping 40 % cuts the image's KV from 72 MiB to ~28.8 MiB —
+a 2.5× cut, which is most of the "2–3× faster decode" because decode is
+bandwidth-bound on KV reads. It's a one-shot serving cut, not a training change.
+
+**Q: Is video temporal pooling just averaging frames?** — §8.2: no. Qwen2-VL-style
+pooling puts a *temporal kernel of 2* in the patch-embed conv, so 2 frames become
+one token per spatial position *inside the encoder* — a learned, motion-aware merge,
+not a post-hoc average of two encoded frames. The `t` position axis counts frame
+-pairs. That's why it beats averaging and halves tokens before the decoder sees them.
 
 **Q: Native vs bolt-on, in your product context (AV)?**
 — Bolt-on (family B) wins: we have a proven perception backbone, a licensed/frozen

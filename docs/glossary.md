@@ -16,6 +16,7 @@ Fast lookup. "Ch N" = where it's explained in this book.
 | **Vision tokens** | The P vectors that stand in for the image in the LLM sequence. Ch 1 §1.6 |
 | **Native multimodal** | One model pre-trained on interleaved data, pixels tokenized, no bolt-on encoder. Ch 8 §8.1 |
 | **VLA** | Vision-Language-Action: VLM + action output (waypoints), trained with driving rewards. Ch 10 §10.5 |
+| **Action tokens** | waypoints/coordinates quantized into a small learned vocab (bins); token-level quantization of a continuous action. Ch 10 §10.5, Ch 8 §8.7 |
 | **World model** | Video/occupancy generation conditioned on (state, action); sim + counterfactuals. Ch 10 §10.7 |
 
 ## The LLM core
@@ -60,6 +61,8 @@ Fast lookup. "Ch N" = where it's explained in this book.
 | **Chat template** | byte-exact role/turn markup; must match train and serve. Ch 6 §6.12 |
 | **LoRA** | low-rank bypass W+(α/r)BA; r≪d; merge at deploy. Ch 7 §7.2 |
 | **QLoRA** | 4-bit (NF4) frozen base + bf16 LoRA; 65B on one GPU. Ch 7 §7.4 |
+| **NF4** | NormalFloat4: 4-bit levels placed at normal-distribution quantiles (not uniform) → 4-bit without collapse. Ch 7 §7.4 |
+| **Double quantization** | quantize the per-block NF4 scale factors themselves (4→8 bit), saving scale memory. Ch 7 §7.4 |
 | **RLHF** | reward model + PPO + KL anchor. Ch 7 §7.7 |
 | **DPO** | direct preference optimization: closed-form RLHF on (win, lose) pairs. Ch 7 §7.8 |
 | **GRPO** | group-relative policy optimization: verifier rewards, within-group advantage, no critic. Ch 7 §7.9 |
@@ -76,6 +79,8 @@ Fast lookup. "Ch N" = where it's explained in this book.
 | **Paged KV** | block-allocated KV with per-request block tables (vLLM). Ch 9 §9.4 |
 | **Prefix sharing / caching** | identical input prefixes share physical KV blocks. Ch 9 §9.4, §9.7 |
 | **Continuous batching** | per-step request admission/exit; throughput↔p99 dial. Ch 9 §9.5 |
+| **Chunked prefill** | slice a long prefill into chunks interleaved with decode steps; flattens the inter-token-latency tail. Ch 9 §9.11 |
+| **Disaggregated serving** | separate prefill and decode worker pools (KV handoff); each phase at its own optimal batch/hardware. Ch 9 §9.11 |
 | **FlashAttention** | SRAM-tiled attention, online softmax, O(T) memory. Ch 9 §9.6 |
 | **Speculative decoding** | draft k tokens, verify in one pass; distribution-exact. Ch 9 §9.8 |
 | **W4A16 / W8A8 / int8 KV** | serving quantization menu: weights-only, activations, cache. Ch 9 §9.9 |

@@ -126,6 +126,19 @@ world models) is all variations of §10.4–10.5:
 - **Action as tokens:** waypoints quantized into a small token vocab (like §8.7
   box tokens) — or an action head on the LM hidden states.
 - **State as text:** speed, throttle, map context formatted into the prompt.
+
+**The quantization arithmetic for action tokens (do this out loud).** A waypoint
+is a pair (x, y) in the ego frame. As text ("[12.3, -4.5]") that is ~8–10 tokens
+per point, and the decimal precision is whatever the tokenizer happens to
+represent. Quantize instead: forward range 50 m split into 1000 bins → 5 cm
+resolution, one special token per bin (1000 extra tokens on a 32k vocab ≈ +4 M
+embedding params, ~0.06 % of a 7 B — negligible). Each waypoint becomes 2 tokens;
+10 waypoints = 20 tokens vs ~80–100 as text. The quantization error is ±2.5 cm
+(half a bin) — far below the range error your own camera stack has at 50 m
+(decimeters to meters), so *the tokens are not the accuracy bottleneck; the
+perception is.* That is the honest version of "action as tokens," and it tells
+you when a regression head is worth it: when meters matter more than the text
+interface (§8.7's trade-off, priced).
 - **Training:** BC on fleet data → (optionally) GRPO with a driving reward
   (collision-free, progress, comfort) → the R1 recipe, with a *driving* verifier.
 
@@ -166,6 +179,28 @@ OccWorld-class work does the same with 3D occupancy (closer to your world:
 generated BEV sequences). The 2026 surveys treat world models as the *data
 infrastructure* behind B/C — the loop is: fleet → VLM catalogs → world model
 generates → policy trains → fleet again.
+
+**How the (state, action) conditioning actually enters (the mechanism).** A raw
+video diffusion model generates plausible footage; a *world* model must generate
+footage that responds to your action. The conditioning is injected at every
+denoising step, not just at the start:
+
+```python
+# one denoising step of an action-conditioned video diffusion model
+z_t   = noisy_video_latent            # [B, T_frames, h, w, C]
+cond  = encoder(state_seq, action_seq)  # your BEV/ego-state + steering/accel
+eps_hat = unet(z_t, t, cond=cond)      # cond enters via cross-attention / AdaLN
+z_t1  = scheduler_step(z_t, eps_hat)
+```
+
+Two injection points matter. **Cross-attention:** each video latent attends to
+the (state, action) tokens, so "what the next frame looks like" is queried
+against "what I'm doing." **AdaLN/FiLM modulation:** the action modulates the
+norm scale/shift of each block, biasing the whole denoising trajectory toward
+the commanded behavior. Without this, you get a video generator; with it, you get
+a *counterfactual* engine — change the action, change the future. That is the
+entire value proposition of Role E, and it is why the conditioning encoder (your
+BEV geometry) is the part you must trust (§10.11 point 4).
 
 **Check:** why is a *video diffusion* model (not a token AR model) the natural
 world-model form? → *video is dense, regular, continuous — parallel denoising
@@ -258,3 +293,17 @@ for valid waypoint tokens; KL anchor to BC policy. All terms computed from the
 fleet clips with *your* geometry (parallax, object consistency) before trusting it
 for data; first use = long-tail catalog animation (§10.7), second = counterfactual
 eval. The BEV conditioning is what makes it *driving* rather than *video*.
+
+**Q: How would you make a VLM output a driving trajectory? (the tokenization question)**
+— §10.5: quantize each (x, y) into bins — 1000 bins over a 50 m forward range = 5 cm
+resolution, one special token per bin (+4 M embedding params, ~0.06 %). 2 tokens per
+waypoint, 20 for 10 waypoints, vs ~80–100 as text. Quantization error ±2.5 cm ≪ the
+camera stack's own range error at 50 m, so tokens aren't the bottleneck — perception
+is. A regression head removes quantization but loses the text/tool interface (§8.7).
+
+**Q: What makes a world model a *counterfactual* engine rather than a video generator?**
+— §10.7: the (state, action) conditioning must be injected at *every* denoising step
+(cross-attention of video latents onto action tokens + AdaLN/FiLM modulation), not
+just at the start. That's what makes "change the action → change the future" true.
+Without it you get plausible footage; with it you get a testable counterfactual — and
+the conditioning encoder (your BEV geometry) is the part you must trust.

@@ -28,7 +28,7 @@ learning NLP" — you're a *perception person who now owns the interface to lang
 | 5 | Q-Former in one breath? | 32 learned queries cross-attend to image features → fixed, tiny, LLM-friendly token set; detail bottleneck. (Ch 5 §5.4.) |
 | 6 | LLaVA training, two stages? | s1: train projector only on captions (ViT+LLM frozen); s2: projector+LLM on GPT-4 instruction data, mask everything but assistant tokens. (Ch 6.) |
 | 7 | Why mask image tokens in the loss? | They're context, not output — supervising them trains the model to generate image vectors. (Ch 6 §6.7.) |
-| 8 | LoRA math? | W + (α/r)BA, r≪d, B init 0, merge at deploy, ~0.1–1% params. (Ch 7.) |
+| 8 | LoRA math? | W + (α/r)BA, r≪d, B init 0, merge at deploy, ~0.1–2% params (r=128 on q,k,v,o → ~1.9%, see M5). (Ch 7.) |
 | 9 | DPO in one breath? | RLHF in closed form: raise relative-to-ref log-prob of preferred, lower dispreferred; no RM, no critic. (Ch 7 §7.8.) |
 | 10 | GRPO in one breath? | Group-sample per prompt, score with a *verifier*, rank within group as advantage, ratio+KL loss; no critic, no learned RM. (Ch 7 §7.9.) |
 | 11 | KV cache: what/why/size? | Reused K,V per position → O(1) new compute per token; size = 2·layers·kv_heads·head_dim·bytes·T. (Ch 9 §9.3.) |
@@ -173,7 +173,7 @@ disengagements, and feed training data to our E2E policy."**
 - catalog bias (VLM names what it knows) → human review queue on novelty-flagged
   clusters;
 - world-model fidelity → validate against fleet geometry before it generates
-  training data (Ch 10 §10.12 last Q).
+  training data (Ch 10 §10.7, §10.12 world-model Q).
 
 **Step 5 — close:** "The VLM is the *semantic* layer: it names, explains, and
 judges. The *geometric* layer — which I've built before — pays for the VLM's

@@ -128,9 +128,12 @@ one head replaces all of them, and it outputs text.*
 
 ## 1.8 Why the LLM decoder won the multimodal race
 
-1. **Data.** ~10¹⁵ text tokens vs ~10¹¹ image–text pairs. Scaling the LLM first,
-   then adding vision, was far cheaper — and bought the *reasoning* that makes VLMs
-   more than captioners.
+1. **Data.** ~10¹⁵ text tokens vs ~10¹¹ image–text pairs — a **~10,000× gap**. Vision
+   can never catch up on data alone, so the winning move was to *not* train vision
+   from scratch: scale the LLM first (where the data and the reasoning are), then
+   bolt vision onto the already-reasoning decoder. That single asymmetry is why the
+   connector, not the encoder, is the part you train (Ch 5–6), and why Family C
+   (native) is expensive enough that only frontier labs do it.
 2. **Text is a universal interface.** Detection (coords as text), reasoning, tool
    calls, agents — one output format does it all.
 3. **Scaling laws transferred.** Decoders scaled cleanly; vision plugged in for free.

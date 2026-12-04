@@ -25,6 +25,33 @@ At an assumed 3 TB/s of memory bandwidth, the idealized ceiling is
 `3,000 GB/s ÷ 14.5 GB ≈ 207 steps/s`, or **207 tokens/s** for one sequence.
 Compute, kernel launches, and less-than-peak bandwidth bring the real rate down.
 
+**Read the two terms — they have different scalings, and that is the whole story.**
+The weight term (`14 GB`) is *constant* in context length; the KV term (`0.54 GB`)
+*grows linearly* with `T`. So:
+
+- **Short context:** the step is ~all weights. Decode is a pure weight-streaming
+  problem → quantize the weights (int4 cuts 14 GB → 3.5 GB, a ~4× ceiling gain).
+- **Long context:** the KV term catches up. At 32k context the KV term is
+  `32,768 × 128 KiB ≈ 4 GiB` for the 7 B — still smaller than its 14 GB of weights.
+  For a 70 B (320 KiB/token) the KV term is `10 GiB` against 140 GB of fp16 weights,
+  so weights still dominate — but a 70 B doesn't fit on one GPU anyway, so both
+  weights *and* KV get sharded across devices (§9.9's int8 KV is what keeps the
+  sharded KV affordable at long context).
+
+**Batching changes which term dominates.** In a batched step of `b` sequences, the
+weights are read *once* (amortized over `b`) but every sequence's KV is read
+*separately*:
+
+```
+bytes/step ≈ 2·N  +  b · (2·layers·T·kv_heads·head_dim·2)
+```
+
+So batching amortizes the *weight* term (raising aggregate throughput) but adds a
+*per-sequence KV* term (raising per-step latency). That single equation is why
+continuous batching (§9.5) trades p99 latency for throughput, and why KV pruning
+(§8.4) and KV quantization (§9.9) exist: they attack the `b · KV` term that
+batching makes worse.
+
 **Consequence (say this in interviews):** decode speed is limited by memory
 bandwidth, so (a) fewer/bigger GQA groups help, (b) quantization helps (fewer bytes
 to read), (c) batching helps *throughput* (weights amortized over users) but costs
@@ -180,6 +207,28 @@ Per-image costs, made explicit (336 px, 576 tokens, 7B-GQA):
 - decode: +576 × 128 KiB = **+72 MiB of KV** while the image stays in context;
 - tiled hi-res (2880 tokens): +360 MiB. Now you *see* why token budgets are product
   decisions.
+
+**The prefill FLOPs, derived (do this out loud).** Prefill cost splits into a
+*matmul* term (linear, grows with `S`) and an *attention* term (quadratic, grows
+with `S²`). For the 7 B geometry (`N ≈ 7e9`, `D = 4096`, 32 layers) and a
+576-token image + 128-token prompt (`S = 704`):
+
+```
+matmul:    2 · N · S            = 2 · 7e9 · 704        ≈ 9.85 TFLOP
+attention: 4 · layers · D · S²  = 4 · 32 · 4096 · 704²  ≈ 0.26 TFLOP
+total      ≈ 10.1 TFLOP
+```
+
+Two things fall out. First, the **image is ~82 % of the matmul cost** (576/704) —
+that is the token-budget argument in one number (Ch 12 §12.3 M4 rounds this to
+~10 TFLOP, the matmul term alone). Second, **attention is still under 3 % here**
+(0.26 of 10.1), because `S = 704` is short: for a typical VLM request, prefill is
+a *matmul* problem, not an attention problem. The crossover where attention
+*catches up* to the matmuls is `S = N / (2·layers·D) ≈ 27,000` tokens for this
+model — so at 32k context (long documents, video) attention becomes the majority
+of prefill, and *that* is when FlashAttention (§9.6) and chunked prefill (§9.11)
+stop being optional.
+
 Standard levers, in order: (1) don't over-tile; (2) prefix-cache the image across
 turns; (3) prune vision KV post-prefill (§8.4); (4) quantize KV; (5) smaller GQA.
 
@@ -188,7 +237,43 @@ first architectural response? → *reject/summarize: run a cheap pass (or a smal
 VLM) per image to produce text summaries, then one long-context query over the
 summaries. Rerouting beats raw context.*
 
-## 9.11 The cost worksheet (do this out loud in interviews)
+## 9.11 Chunked prefill and disaggregated serving (the modern scheduler)
+
+Continuous batching (§9.5) admits requests per step, but a single *prefill* is a
+long, compute-heavy pass. Drop a 3,000-token prefill into a decode step and every
+user already decoding waits for it — their inter-token latency spikes. Two fixes,
+both about *not letting a prefill stall a decode*:
+
+**Chunked prefill.** Slice a long prefill into fixed-size chunks (e.g. 512 tokens)
+and *interleave* them with decode steps:
+
+```python
+def chunked_prefill(req, chunk=512):
+    while req.remaining_prefill() > 0:
+        model.step(req.next_chunk(chunk))   # one chunk per scheduler step
+        model.step(decode_batch())           # every running decode advances too
+    # req's KV is built incrementally; its first generated token is unchanged
+```
+
+The first token of a long prompt is delayed by a few steps, but *nobody else's*
+latency moves — the inter-token-time (ITL) tail flattens. This is why vLLM exposes
+`--enable-chunked-prefill` and why "max num batched tokens" is a real SLO dial.
+
+**Disaggregated (prefill/decode split) serving.** The two phases have different
+bottlenecks (§9.1: compute vs bandwidth), so running them on the *same* GPU forces
+one hardware choice for two jobs. The frontier splits them onto separate pools:
+prefill workers (compute-optimized, big batches) build KV, then hand it to decode
+workers (bandwidth-optimized, large resident batches) over high-speed interconnect.
+DistServe / Mooncake / vLLM's disagg mode do this. The cost is a KV-transfer
+pipeline; the payoff is that each phase runs at its own optimal batch size and
+hardware — and a VLM's image prefill (§9.10) is exactly the kind of burst that
+benefits, because it no longer contends with the decode stream.
+
+**Check:** when does chunked prefill *hurt*? → *when time-to-first-token is the
+binding SLO and prompts are short — chunking delays the first token for no
+latency-tail benefit. It's a tail-latency tool, not a throughput tool.*
+
+## 9.12 The cost worksheet (do this out loud in interviews)
 
 Given: model N params, context T, batch b, tok/s target.
 1. **Memory:** weights (N×bytes) + KV (b×T×KV/token) + activations ≈ fits where?
@@ -223,7 +308,7 @@ lower image cap, check that small-text accuracy still meets the product target.
 → *the vision token budget (how many image tokens per query) — it moves both
 prefill FLOPs and the permanent KV tax, for every request.*
 
-## 9.12 ❓ Interview
+## 9.13 ❓ Interview
 
 **Q: How much KV memory for X?** — formula + numbers, shown (§9.3). Then: "so we
 quantize the KV / cap context / share prefixes."
@@ -238,6 +323,24 @@ in SRAM, online softmax, O(T) memory, fewer HBM bytes → also faster.
 **Q: Why is decoding bandwidth-bound?** — per token: read all weights + all KV;
 HBM/s sets the ceiling; batching amortizes weight reads; quantization cuts bytes;
 pruning cuts KV. (Four levers, one cause.)
+
+**Q: Derive the decode ceiling for a 7 B on an H100.** — §9.2: bytes/step ≈ weights
+`2·N` (14 GB fp16) + KV `2·layers·T·kv_heads·head_dim·2` (≈0.54 GB at 4k) ≈ 14.5 GB;
+at ~3 TB/s that's ~207 tok/s idealized, real ~150 because of kernel overhead. Then
+say which term you'd attack at short vs long context (weights vs KV).
+
+**Q: When does attention, not the matmuls, dominate prefill?** — §9.10: matmul is
+`2·N·S` (linear in S), attention is `4·layers·D·S²` (quadratic). For the 7 B they
+cross at `S = N/(2·layers·D) ≈ 27,000` tokens. So a 700-token image+prompt is
+~97 % matmul; a 32k document is attention-bound — and *that* is when FlashAttention
+and chunked prefill (§9.11) become mandatory.
+
+**Q: What does chunked prefill buy, and when does it hurt?** — §9.11: it slices a
+long prefill into chunks interleaved with decode steps, so a big image prefill stops
+stalling every other user's inter-token latency. It *hurts* time-to-first-token when
+prompts are short and TTFT is the SLO — it's a tail-latency tool, not a throughput
+tool. Disaggregated serving (§9.11) is the heavier version: separate prefill/decode
+pools so each runs at its own optimal batch and hardware.
 
 **Q: Design a VLM endpoint for 100k document-questions/day, p95 < 5s.**
 — (1) budget: avg ~2k vision + 512 text tokens, 300-token answers; (2) int4 7–8B +

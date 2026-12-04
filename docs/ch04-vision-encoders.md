@@ -31,6 +31,14 @@ def vit_forward(x):
 `conv2d(kernel=14, stride=14)` *is* patch embedding — you already knew this; the
 ViT just keeps every patch as a token instead of pooling them down.
 
+**What the encoder actually costs (ViT-L/14, the LLaVA default).** `D = 1024`,
+24 layers, 16 heads, FFN width 4096. Per layer: attention `4·D² ≈ 4.19 M` params
+(q/k/v/o), FFN `2·D·4096 ≈ 8.39 M` → ~12.6 M/layer × 24 ≈ **302 M**, plus the
+patch-embed conv (`3·14·14·1024 ≈ 0.6 M`). So the ViT is ~0.3 B — about 4 % of a
+7 B decoder, but it runs on *every image, every request*, and its attention is
+quadratic in patch count (§4.5). That's why "which encoder" is a serving decision,
+not just an accuracy one.
+
 **Check:** 336×336 input, patch 14 → how many tokens? → *24×24 = 576. (That's the
 number LLaVA lives with.)*
 
@@ -100,10 +108,29 @@ pos = grid_embed[h, w]
 # (c) M-RoPE (Qwen2-VL decoder): allocate channels to time, height, and width
 ```
 
-Rotary positions can be computed for new grid sizes without resizing a learned
-table. Learned grids can also support another resolution by interpolating patch
-positions (keeping any class token separate). Neither scheme guarantees good
-accuracy at grid sizes never seen in training.
+**How M-RoPE actually splits the head (the mechanism).** RoPE rotates pairs of
+channels by an angle proportional to position (§2.7). M-RoPE divides the head's
+rotary channels into three groups and gives each group its *own* position axis:
+
+```
+head_dim = 128  →  64 rotary pairs, split 16/24/24 across (t, h, w)
+text token:    position = (p, p, p)       # all three axes share the token index
+image token:   position = (t, row, col)   # frame, row, column — independent
+```
+
+Because each axis rotates independently, `q_i · k_j` factorizes into three relative
+terms — one per axis — so the model can learn "one row down" (Δrow = 1) that holds
+whether the grid is 16 or 32 patches wide. A flattened 1D index cannot express
+that: at width 16, offset +16 is "one row down"; at width 32 it is "two rows down."
+The split is not even thirds — Qwen2-VL's config gives 16/24/24 rotary pairs to
+t/h/w, more channels for space than time. This is the concrete reason Qwen2-VL
+handles variable resolution and video with one position scheme.
+
+**The interpolation caveat (know the limit).** Rotary positions can be computed for
+new grid sizes without resizing a learned table. Learned grids can also support
+another resolution by interpolating patch positions (keeping any class token
+separate). Neither scheme guarantees good accuracy at grid sizes never seen in
+training — extrapolation is *possible*, not *free*.
 
 **Check:** why prefer explicit row and column coordinates for variable grids? →
 *a vertical neighbor stays one row away whether the image grid is 16 or 32
@@ -139,6 +166,31 @@ def dino_pair_loss(s, t):
     t = sharpen(t, tau_t=0.07)     # softmax over a *sharpened* teacher
     return mean(-log_softmax(cos_sim(s, t).T, dim=1))   # crop ↔ global alignment
 ```
+
+**Centering — the collapse defense, mechanically.** If the network maps every
+input to the same vector, the loss is trivially minimized (all similarities
+equal) — this is *representation collapse*. DINO blocks it by subtracting a
+running mean `g` from the teacher's outputs before the softmax: `t ← t − g`, where
+`g` is an EMA of the teacher's mean over the batch. Centering makes the
+*teacher's* distribution non-degenerate (it can't be constant, because you just
+removed its mean), and the student chases that non-degenerate target. (The
+complementary trick, *sharpening*, keeps the target from becoming uniform.)
+
+**Sharpening — why a low teacher temperature.** The teacher's cosine similarities
+are passed through a softmax with a *small* temperature `τ_t` (DINOv2 uses
+`τ_t ≈ 0.04–0.07`). A small `τ_t` makes the target distribution peaked — closer to
+a one-hot "this crop belongs to this global region" — so the student gets a crisp,
+high-confidence assignment to match. Too sharp (`τ_t → 0`) and the target is one-hot
+and the gradient vanishes for wrong assignments; too soft and the target is uniform
+and teaches nothing. The temperature is the dial between "hard labels" and "no
+signal."
+
+**The asymmetry is the whole point.** The teacher sees a *global* view (full image
+context); the student sees *local* crops. So the student's patch features are forced
+to predict what that patch looks like *in the context of the whole image* — a patch
+of a wheel learns "I'm a wheel of a car," not just "I'm round." Reverse the
+direction and you lose the global-context supervision that makes dense features
+work.
 
 - **Centering** both sides: stops one spatial region from dominating (collapse defense).
 - **Teacher sharpening**: a soft but peaked target — hard enough to teach fine detail,
@@ -206,6 +258,19 @@ Cost: more tokens → more prefill/KV — hence the whole token-budget literatur
 **Q: DINOv2 in one breath?** — Self-distillation: EMA teacher on global views
 supervises student on local crops with centered, sharpened cosine contrastive loss;
 produces dense features without labels; registers absorb artifacts.
+
+**Q: Why does DINOv2 need *both* centering and sharpening?** — §4.8: they defend
+against two opposite collapse modes. Centering (subtract the teacher's running mean)
+stops the teacher from becoming *constant* — the trivial all-same-vector solution.
+Sharpening (low teacher temperature `τ_t ≈ 0.04–0.07`) stops the target from becoming
+*uniform* — no signal. Centering keeps the target non-degenerate; sharpening keeps it
+informative. Drop either and the dense features degrade.
+
+**Q: How does M-RoPE give a ViT/LLM 2D position without a 2D table?** — §4.6: split
+the head's rotary channels into three groups (t, h, w) and rotate each group by its
+own axis's position. Text uses `(p, p, p)`; an image patch uses `(t, row, col)`. The
+dot product factorizes into three relative-position terms, so "one row down" holds at
+any grid width — which a flattened 1D index can't express.
 
 **Q: Your driving VLM is bad at small objects (plates, cones). What do you touch,
 in order?** — (1) resolution: dynamic-res/tiling or a higher native res; (2) encoder:

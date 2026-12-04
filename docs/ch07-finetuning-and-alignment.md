@@ -42,8 +42,35 @@ def lora_linear(x, W, A, B, alpha, drop):
 # trained: A (init N(0, 0.02²)), B (init 0)  →  delta = 0 at step 0 (safe start)
 ```
 
-- New params: `r·(d+k)` per matrix vs `d·k` for full. With r=64 and d=k=4096,
-  that's 524,288 parameters, or 3.125% of this matrix (not of the whole model).
+**The parameter arithmetic, done once and kept.** New params per adapted matrix =
+`r·(d + k)` (the two factors) vs `d·k` for the full matrix. For a 7 B decoder with
+`d = k = 4096` and `r = 128`, applied to `q, k, v, o` in all 32 layers:
+
+```
+per matrix:  128 · (4096 + 4096)      = 1,048,576 params
+per layer:   4 matrices · 1,048,576   = 4,194,304
+whole model: 32 layers · 4,194,304    = 134,217,728  ≈ 134 M  ≈ 1.9 % of 7 B
+```
+
+(That is the same number as Ch 12 §12.3 M5 — the book carries it consistently.)
+Note the GQA caveat: with `n_kv_heads < n_heads`, the `k`/`v` projections have
+narrower *output* widths, so their true count is `r·(d_in + d_out)` with the actual
+widths, not the square `4096×4096` assumed above. Square is an upper bound.
+
+**The memory arithmetic — what LoRA actually saves.** Training memory is dominated
+by *model state*, which for full fine-tuning with Adam is ~16 bytes/param:
+
+| | weights | gradients | Adam m+v (fp32) | model state |
+|---|---|---|---|---|
+| full FT (7 B) | 14 GB (bf16) | 14 GB (bf16) | 56 GB (fp32) | **~84 GB** |
+| LoRA (7 B base + 134 M adapter) | 14 GB (frozen bf16) | 0.27 GB (bf16) | 1.07 GB (fp32, adapter only) | **~15.3 GB** |
+
+The frozen base still needs its 14 GB of weights in memory — LoRA does **not**
+shrink that. What it shrinks is gradients + optimizer state, because those exist
+only for the 134 M trainable params, not the 7 B. That is why LoRA is a *training*
+technique (§7.3's "merge at deploy") and why QLoRA (§7.4) exists: to attack the
+14 GB that remains.
+
 - Applied to q,k,v,o (and often gate/up/down) of selected layers.
 - **Merge at deploy:** `W ← W + (α/r)·B·A` → zero inference overhead. This is the
   line that makes LoRA a *training* technique, not a *serving* one.
@@ -91,12 +118,25 @@ memory  ──► 65B fine-tuning demonstrated on one 48 GB GPU in the QLoRA pap
 ```
 
 The base is frozen at 4-bit; only the bf16 adapter trains. Quality ≈ full-FT for
-many SFT tasks at a fraction of the memory. NF4 (normal Float 4) is a
-quantization that respects the parameter distribution (most weights are
-~normal) — the detail that makes 4-bit work without a quality collapse.
-The [QLoRA paper](https://arxiv.org/abs/2305.14314) also quantizes the scales
-and uses paged optimizers to handle memory spikes; 4 bits per base parameter
-alone is not a peak training memory estimate.
+many SFT tasks at a fraction of the memory. **Why 4-bit doesn't collapse — NF4.**
+Weights are approximately normal-distributed, so a *uniform* 4-bit grid wastes
+levels on the tails and under-resolves the dense middle. NF4 (NormalFloat4) places
+its 16 quantization levels at the **quantiles of a normal distribution** — more
+levels where the weights actually are. That single choice is most of the reason
+4-bit works without a quality collapse; it is not magic, it is matched quantization.
+
+Two more pieces the paper adds (name them, don't oversell them):
+- **Double quantization:** the per-block scale factors are themselves quantized
+  (4-bit → 8-bit), saving ~a MB per billion params of scale storage.
+- **Paged optimizers:** Adam moments are offloaded to CPU RAM when a memory spike
+  hits, so training survives transient OOM instead of crashing.
+
+**The memory budget, concretely.** A 65 B base at 4 bits is `65e9 × 0.5 B ≈ 32.5 GB`
+of frozen weights — that alone nearly fills a 48 GB card. The remaining ~15 GB
+must hold the bf16 adapter, activations, and the (paged) optimizer state for the
+adapter only. That is why "65 B on one 48 GB GPU" is true but tight: it is the
+*weights* that dominate, and QLoRA's job is to shrink them enough that the rest
+fits. 4 bits per base parameter alone is **not** a peak-training-memory estimate.
 
 **Check:** where does QLoRA's quality actually come from, given 4-bit weights?
 → *the gradients never touch the base — only the bf16 adapter is optimized;
@@ -150,9 +190,39 @@ the policy chases the RM's blind spots until the text rots.*
 
 ## 7.8 DPO: RLHF without the RL
 
-DPO rewrites the PPO objective in closed form: with the right algebra, the
-KL-constrained optimum has a known form, so you can **skip the RM and the critic
-and train directly on preference pairs**:
+DPO rewrites the PPO objective in closed form. Here is the algebra the book's
+earlier drafts skipped — it is four lines and it is *the* interview answer.
+
+**Start from KL-regularized RLHF:**
+
+```
+max_π  E_{y~π}[ r(x, y) ]  −  β · KL( π ‖ π_ref )
+```
+
+This has a known optimum — a Gibbs/posterior form:
+
+```
+π*(y | x)  =  (1 / Z(x)) · π_ref(y | x) · exp( r(x, y) / β )
+```
+
+**Invert it for the reward.** Take logs and solve for `r`:
+
+```
+r(x, y)  =  β · log[ π*(y|x) / π_ref(y|x) ]  +  β · log Z(x)
+```
+
+**Substitute into Bradley-Terry.** The preference model says
+`p(y_w ≻ y_l | x) = σ( r(x,y_w) − r(x,y_l) )`. The `β·log Z(x)` term is identical
+for both completions and **cancels in the difference** — that is the whole trick,
+because the intractable partition function never has to be computed:
+
+```
+r(x,y_w) − r(x,y_l)  =  β · [ (log π*(y_w|x) − log π_ref(y_w|x))
+                            − (log π*(y_l|x) − log π_ref(y_l|x)) ]
+```
+
+**The loss.** Replace `π*` with the policy being trained and minimize negative
+log-likelihood of the observed preference:
 
 ```python
 def dpo_loss(policy, ref, x, y_win, y_lose, beta=0.1):
@@ -167,6 +237,14 @@ def dpo_loss(policy, ref, x, y_win, y_lose, beta=0.1):
 Read it: "raise the *relative* (vs ref) log-prob of the winner, lower the loser's."
 No sampling loop, no RM, no critic — two forward passes, stable, good-enough.
 Cost: you inherit the preference data's quality; garbage pairs → garbage alignment.
+
+**Why β is the KL term in disguise.** `β` is exactly the KL coefficient from the
+original objective. Small β → the policy is free to move far from `π_ref` (aggressive
+alignment, more reward-hacking risk); large β → it stays anchored (conservative).
+And the `ref` model is not optional: if `π = π_ref`, both brackets are zero, the
+sigmoid input is zero, and the gradient vanishes — `ref` is what makes "the policy
+moved relative to where it started" measurable. Without it, the model could satisfy
+"win > lose" by collapsing *both* to high-probability junk.
 
 **Check:** why keep the `ref` model in the loss at all? → *it's the KL term in
 disguise: without it the model can satisfy "win > lose" by collapsing both to
@@ -191,6 +269,29 @@ def grpo_step(policy, ref, prompt, reward_fn, G=8, beta=0.001):
         loss += beta * kl(policy, ref)                  # keep the anchor
     return loss / G
 ```
+
+**What "group-relative advantage" actually computes.** PPO estimates an advantage
+`A(y) = R(y) − V(x)` with a learned value network `V` (the critic). GRPO deletes
+`V` and estimates the baseline *from the group itself*: the mean reward of the G
+samples for the *same* prompt. So `adv[i] = (R_i − mean(R)) / std(R)` says "how much
+better is this answer than the *average answer the model itself produces for this
+question*." Two consequences worth saying out loud:
+
+1. **The baseline is per-prompt, not global.** A hard prompt where every sample
+   scores 0.2 and an easy prompt where every sample scores 0.9 are normalized
+   separately, so the advantage is scale-free across prompts — the model isn't
+   biased toward "easy" prompts that happen to have higher raw reward.
+2. **The same advantage is applied to every token in the answer.** There is no
+   per-token credit assignment; a correct 200-token reasoning chain gets one scalar.
+   That is the simplification that removes the critic — and the price is blunter
+   credit than PPO's per-token `A`.
+
+**The failure mode the `1e-8` is hiding.** If all G samples score identically
+(`std(R) = 0`), every `adv` is 0 and the group contributes **zero gradient**. So a
+prompt the model *always* gets right, or *always* gets wrong, teaches it nothing —
+GRPO only learns from prompts where the model's success is *variable*. This is why
+GRPO curricula mix difficulty: you need prompts at the model's edge. It is also why
+reward variance, not reward mean, is the thing to monitor during training.
 
 Why it won: one less model (no critic), no learned RM (the *verifier* is the
 reward — a unit test for the answer), and the group normalization makes the
@@ -221,22 +322,39 @@ itself can be wrong. In text, a unit test settles it.*
 ## 7.11 ❓ Interview
 
 **Q: LoRA math, on the whiteboard.** — §7.1–7.2: W + (α/r)BA, r ≪ d, B init 0,
-merge at deploy, ~0.1–1% params. Then say which matrices you'd apply it to.
+merge at deploy. Then give the *number*: r=128 on q,k,v,o of a 7 B (d=k=4096, 32
+layers) is `4·32·128·8192 ≈ 134 M ≈ 1.9 %`. Then say which matrices you'd apply it
+to, and that GQA makes k/v narrower than the square upper bound.
 
 **Q: Full FT vs LoRA vs QLoRA — how do you choose?**
 — Compute × data × goal. Max quality + big data + compute: full FT. One-off domain
 adaptation: LoRA. 70B-class on one GPU: QLoRA. Many domains, one base: LoRA zoo.
-Always: freeze the ViT unless you have a reason (§7.5).
+Always: freeze the ViT unless you have a reason (§7.5). Add the memory reason:
+full FT of 7 B is ~84 GB of model state; LoRA cuts gradients+optimizer to the
+adapter (~15 GB total); QLoRA attacks the frozen 14 GB itself via NF4 (§7.4).
 
 **Q: DPO vs PPO — when would you still use PPO?**
 — When you have *online* signal PPO can use that DPO can't express: a reward model
   over live user behavior, or you need to sample *new* behavior (DPO only reshapes
   pairs you already have). Otherwise DPO/GRPO: simpler, cheaper, stable.
 
+**Q: Derive DPO from RLHF.** — §7.8, four beats: (1) the KL-regularized objective
+has Gibbs optimum `π* ∝ π_ref·exp(r/β)`; (2) invert for `r = β·log(π*/π_ref) +
+β·logZ`; (3) plug into Bradley-Terry — `logZ` cancels in the difference; (4) the
+loss is `−log σ(β·[(logπ_w − logπ_ref_w) − (logπ_l − logπ_ref_l)])`. Punchline:
+the intractable partition function never gets computed, and `ref` *is* the KL term.
+
 **Q: GRPO in one breath, and its prerequisite?**
-— Sample a group per prompt, score with a *verifier*, rank within group, train with
-  ratio + KL anchor; no critic, no learned RM. Prerequisite: a reward you can
-  compute programmatically (answer-correct, format-valid, IoU, tool-success).
+— Sample a group per prompt, score with a *verifier*, rank within group as the
+advantage (`(R − mean)/std`), train with ratio + KL anchor; no critic, no learned
+RM. Prerequisite: a reward you can compute programmatically (answer-correct,
+format-valid, IoU, tool-success).
+
+**Q: When does GRPO teach a model *nothing*?**
+— When every sample in a group scores the same: `std(R) = 0` → every advantage is
+zero → zero gradient (§7.9). Always-right and always-wrong prompts are invisible
+to GRPO, so it only learns from prompts at the model's edge — which is why the
+curriculum must mix difficulty and why you monitor reward *variance*, not mean.
 
 **Q: How would you fine-tune a 7B VLM on 50k AV (image, caption+QA) pairs, 4×H100?**
 — ViT frozen; connector full-train; LLM LoRA r=128–256 (attention+FFN) @ ~1e-4;

@@ -104,6 +104,29 @@ both ways.*
   at least one hallucinated object. Neither measures omission; track recall
   separately if missing objects matters.
 
+**The formulas, so you can compute them (not just name them).** For a set of `N`
+captions where caption `j` mentions `m_j` object instances, of which `h_j` are
+hallucinated:
+
+```
+CHAIR_i = ( Σ_j h_j ) / ( Σ_j m_j )        # instance-level: hallucinated / mentioned
+CHAIR_s = ( #{j : h_j > 0} ) / N            # caption-level: captions with ≥1 hallucination
+```
+
+**Worked numbers.** 100 captions; total mentioned instances `Σm_j = 400`; total
+hallucinated `Σh_j = 60`; 35 captions contain at least one hallucinated object.
+Then `CHAIR_i = 60/400 = 0.15` (15 % of mentioned objects are invented) and
+`CHAIR_s = 35/100 = 0.35` (35 % of captions are contaminated). Note the two tell
+different stories: a model can have low `CHAIR_i` (few hallucinated objects overall)
+but high `CHAIR_s` (hallucinations spread thinly across *many* captions). Report
+both.
+
+**POPE's splits, computed.** POPE asks ~300 binary questions split into random /
+popular / adversarial negatives. For each split report accuracy, precision, recall,
+F1. The trap: a model that answers "yes" to everything gets ~50 % overall accuracy
+but **0 % on the "No" split** (it never correctly says no). So overall accuracy is
+meaningless without the split — the split is where prior-driven answering shows up.
+
 **Check:** POPE accuracy 92% overall but 84% on the "No" split — what's the story?
 → *the model says "yes" to things that aren't there (prior-driven #5/#1). Overall
 hides it; the split exposes it. Always report the split.*
@@ -134,6 +157,24 @@ Known biases (name at least two in an interview):
 **Check:** how do you calibrate a VLM judge? → *a 100–300 item human-labeled subset:
 correlate judge scores vs human scores (Spearman), weight rubric criteria to match,
 re-check monthly. Judge is a *proxy* — measure the proxy's error.*
+
+**What "calibrate" means mechanically.** You have judge scores `J(x)` and human
+scores `H(x)` on the same ~100–300 items. Two things to check, in order:
+
+1. **Rank agreement (Spearman ρ):** `ρ = 1 − 6·Σd² / (n(n²−1))`, where `d` is the
+   rank difference between judge and human for each item. ρ near +1 means the judge
+   *ranks* answers the way humans do — which is what you need if the judge is used
+   to *rank* or *select* (e.g. a review queue). Report it; a judge with ρ < ~0.6 is
+   not trustworthy for ranking.
+2. **Criterion weights:** if the judge scores sub-criteria (perception, grounding,
+   faithfulness…) and you combine them into a total, fit the weights so the combined
+   score correlates best with the human total. An unweighted average of sub-scores is
+   a guess; fitted weights are a calibration.
+
+Then **re-check monthly** (or on every judge-model update): a judge is a versioned
+instrument, and its drift is invisible unless you re-measure it against humans. The
+one-line interview version: *"the judge is a proxy; I measure the proxy's error
+against human labels, not the judge's confidence."*
 
 ## 11.8 Building your own eval set (the recipe, driving-flavored)
 
@@ -225,6 +266,18 @@ layer as the final say (§10.10).
   training (§11.5). Measure: POPE (No-split), CHAIR, MMVP minimal pairs (§11.6).
   Fix: negative-pair DPO, grounding rewards (IoU verifier + GRPO), resolution/data
   for the thin-evidence cases, and *never* token-prune the evidence (§11.5 check).
+
+**Q: Compute CHAIR from raw counts.** — §11.6: `CHAIR_i = Σh_j / Σm_j` (hallucinated
+instances over mentioned instances), `CHAIR_s = #captions with ≥1 hallucination / N`.
+Give the worked example (400 mentioned, 60 hallucinated, 35/100 contaminated →
+`CHAIR_i = 0.15`, `CHAIR_s = 0.35`) and say why you report *both* — low instance rate
+with high caption rate means hallucinations are spread thin across many captions.
+
+**Q: How do you calibrate a VLM judge, mechanically?** — §11.7: on 100–300
+human-labeled items, compute Spearman ρ between judge and human ranks (ρ < ~0.6 is
+untrustworthy for ranking), fit the rubric criterion weights to maximize agreement,
+and re-measure on every judge update. The judge is a versioned proxy — you measure
+its error, not its confidence.
 
 **Q: Your eval says the model is great; the product team says it's terrible. Who's right?**
 — The eval is wrong about *the product*: check stratification (§11.8 #2 — are the

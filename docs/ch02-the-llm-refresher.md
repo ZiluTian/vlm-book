@@ -225,6 +225,20 @@ until the context window closes, so it's a memory-planning problem, not a fixed 
 **FLOPs/token ≈ 2 · N_params** (each weight does one multiply-add per token),
 plus the O(T_total·D_kv) KV read. 7B model → ~14 GFLOP/token.
 
+**Why the factor is 2 (derive it, don't recite it).** Every weight participates in
+exactly one multiply-accumulate per token it processes: `y += w·x`. A multiply-add
+is **2 FLOPs** (one multiply, one add). So one token through an `N`-parameter model
+costs `2·N` FLOPs of matmul. For 7 B that is `2 × 7×10⁹ = 14 GFLOP/token`. Two
+corollaries worth saying:
+
+- **Prefill of `S` tokens** ≈ `2·N·S` FLOPs (the matmul term); training ≈ `3×` that
+  (backward pass is ~2× the forward). This is Ch 9 §9.10's prefill estimate.
+- **Attention is a separate term** that grows with context: across all layers,
+  decoding one token costs `~4·layers·D·T_total` FLOPs (one query × `T_total`
+  keys, two matmuls) — negligible against the `2·N` weight term until the context
+  is very long (crossover `T_total ≈ N/(2·layers·D) ≈ 27k` for a 7 B; Ch 9 §9.10
+  shows it).
+
 **Memory:**
 - weights: `N × bytes/param` (fp16: 14 GB for 7B; int4: ~4 GB)
 - KV/token: `2 · n_layers · n_kv_heads · head_dim · bytes` (§2.8's formula)
@@ -264,3 +278,16 @@ relative geometry baked into q·k; cheap; extrapolates modestly.
 
 **Q: What breaks if you remove the KV cache?** — Decode becomes O(T²) per step
 (recompute attention every token) — nobody does this; the cache is *the* inference trick.
+
+**Q: Derive FLOPs/token = 2·N.** — §2.14: each weight does one multiply-add per
+token = 2 FLOPs, so one token through an N-param model is `2·N` FLOPs of matmul
+(7 B → 14 GFLOP/token); prefill of S tokens is `2·N·S`, training ~3× that. Attention
+adds a separate `~4·layers·D·T_total` term (all layers) that's negligible until
+context is very long.
+
+**Q: When does attention, not the matmuls, dominate decode?** — §2.14 / Ch 9 §9.10:
+matmul is `2·N` (constant per token), attention is `~4·layers·D·T_total` (grows with
+context). For a 7 B they cross around `T_total ≈ 27,000` tokens, so short-context
+decode is matmul/bandwidth-bound on weights, but long-context decode starts paying
+for attention too — which is why long-context serving needs KV quantization and
+chunked prefill.

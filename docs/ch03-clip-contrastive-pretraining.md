@@ -165,6 +165,34 @@ batch contains two dog photos, “A dog on grass” might describe both, even th
 standard CLIP treats it as positive for only one. The other match is a *false
 negative*; see the worked example in §3.8 for what it does to the gradient.
 
+### The gradient, and why it explains hard negatives and temperature
+
+Cross-entropy against a softmax has a famously clean gradient. For one row with
+logits `z` and target `y`, the loss is `−log softmax(z)_y`, and
+
+```
+∂loss / ∂z_j  =  softmax(z)_j  −  1[j = y]
+```
+
+So the gradient on each logit is **(its probability) minus (1 if it's the positive,
+else 0)**. Read it as a push/pull:
+
+- the **positive** logit gets `p_y − 1 < 0` → it is pushed **up**;
+- every **negative** logit gets `p_j > 0` → it is pushed **down**, *in proportion to
+  its probability*.
+
+Two consequences the book's earlier drafts only asserted:
+
+1. **Hard negatives get the biggest push.** A negative that already scores high
+   (large `p_j`) receives the largest downward gradient. That is *why* in-batch
+   negatives self-mine: the batch's most-confusing distractor is automatically the
+   one trained on hardest. It is also why a **false negative** (a true match in the
+   negative slot) is so damaging — it gets pushed down *hard*.
+2. **Temperature rescales the whole gradient.** The logits fed to the softmax are
+   `cos / τ`, so by the chain rule `∂loss/∂cos = (1/τ)·(softmax − onehot)`. Lowering
+   `τ` multiplies every gradient by `1/τ` — it sharpens *and* amplifies. That's the
+   mechanical reason τ is co-tuned with batch size (§3.5–3.6), not a free knob.
+
 **Check:** why run the task in both directions? → *choosing the right caption for
 an image doesn't guarantee that the caption picks the right image. The two
 losses train both retrieval directions.*
@@ -341,6 +369,18 @@ Keep this list — it's the "why does the stack exist" cheat sheet.
 — More negatives add terms to the softmax denominator; lower temperature
    concentrates mass on the largest logits. The effect depends on how closely
    the new negatives score to the positive, not just on the batch size.
+
+**Q: Write the InfoNCE gradient and explain hard negatives.** — §3.4: for a row with
+logits `z` and positive `y`, `∂loss/∂z_j = softmax(z)_j − 1[j=y]`. The positive is
+pushed up (`p_y − 1 < 0`); each negative is pushed down *by its own probability*. So
+the highest-scoring (hardest) negative gets the largest gradient — in-batch negatives
+self-mine, and a false negative in the negative slot gets pushed down hard.
+
+**Q: Why is temperature co-tuned with batch size, mechanistically?** — §3.4: logits
+are `cos/τ`, so `∂loss/∂cos = (1/τ)·(softmax − onehot)`. Lowering τ multiplies every
+gradient by `1/τ` — it sharpens the distribution *and* amplifies the update. More
+negatives (bigger batch) plus lower τ can over-weight the single hardest distractor,
+which is why the two are tuned together, not independently.
 
 **Q: Why L2-normalize the embeddings?**
 — Similarity becomes pure cosine (geometry, not scale); logits stay bounded so the

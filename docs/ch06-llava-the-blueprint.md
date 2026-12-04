@@ -13,6 +13,22 @@
 Both original LLaVA and LLaVA-1.5 use alignment followed by instruction tuning.
 The original uses a linear projector; LLaVA-1.5 uses an MLP and a 336-pixel encoder.
 
+**The parameter budget, counted (LLaVA-1.5-7B).** This is the number to have on
+the whiteboard, because it shows the bridge is negligible and the LLM dominates:
+
+| Component | Config | Params |
+|---|---|---|
+| Vision encoder | CLIP ViT-L/14-336 (24 layers, D=1024) | ~0.3 B |
+| Projector | MLP 1024→4096→4096 (§5.3) | ~21 M |
+| LLM | Vicuna-7B (32 layers, D=4096, vocab 32k) | ~6.74 B |
+| **Total** | | **~7.07 B** |
+
+The LLM is ~95 % of the stack; the projector is ~0.3 %. So in stage 1 you train
+0.3 % of the parameters but you are *steering 100 % of the input* — the leverage is
+in the bridge's position, not its size. (Breakdown of the 6.74 B: embedding
+`32k×4096 ≈ 0.13 B`; each of 32 layers `4·4096² (attn) + 3·4096·11008 (SwiGLU FFN)
+≈ 0.20 B` → 6.44 B; output head `4096×32k ≈ 0.13 B`.)
+
 **Check:** which component holds the most parameters? → *the LLM. In stage 1
 only the much smaller projector trains, although both backbones still run.*
 
@@ -154,6 +170,24 @@ for image, caption in batch:
     loss.backward()      # grads flow into projector only (ViT & LLM frozen)
 ```
 
+**Size the run (the arithmetic that makes "cheap" concrete).** 558 k pairs at batch
+256 is ~2,180 steps/epoch, and LLaVA-1.5 ran **1 epoch** — a few hours on 8×A100.
+Why is that cheap when stage 2 isn't? Three reasons, all about what *doesn't* move:
+
+- **No optimizer state for the backbone.** Adam stores 2 moments per *trainable*
+  param. Stage 1 trains only the ~21 M projector, so optimizer state is ~21 M × 8 B
+  ≈ 0.17 GB — vs ~84 GB for full-FT of the 7 B (Ch 7 §7.2). The frozen ViT and LLM
+  need no moments, no gradient buffers.
+- **But the forward is still full-cost.** You run the ViT and the 7 B LLM forward
+  on every sample, and backprop *through* the LLM to reach the projector (the
+  gradient must pass through frozen layers to get to the trainable bridge). So
+  stage 1 is not "free because the model is small" — it's "cheap because only 0.3 %
+  of the params update and carry optimizer state."
+- **One epoch is enough.** The projector only has to learn a *linear-ish map between
+  two fixed spaces*; it's a small, well-conditioned regression, not a behavior
+  change. Stage 2 (which changes *behavior*) is the one that needs care and more
+  epochs.
+
 After stage 1: the projector speaks the LLM's language. Text-only LLM behavior is
 *untouched* (it never received a gradient).
 
@@ -262,6 +296,17 @@ masking line ("only assistant tokens are supervised"). 60 seconds, no gaps.
 **Q: Why two training stages?** — Stage 1 aligns two *pre-trained, frozen* spaces
 with a tiny trainable bridge (cheap, safe); stage 2 adapts the bridge+LLM to
 instruction behavior. Skipping stage 1 → unstable joint start + LLM drift.
+
+**Q: Give the LLaVA-1.5-7B parameter budget.** — §6.1: ViT-L ~0.3 B + projector
+~21 M + Vicuna-7B ~6.74 B ≈ 7.07 B. The LLM is ~95 %; the bridge ~0.3 %. The point:
+the bridge is tiny but *positions* 100 % of the input — leverage comes from where it
+sits, not how big it is.
+
+**Q: Why is stage 1 cheap if you still run the full forward?** — §6.9: you run the
+ViT and 7 B LLM forward and backprop *through* the LLM to reach the projector, so
+compute is not skipped. What's saved is *optimizer state and gradient buffers* —
+only the ~21 M projector updates, so Adam moments are ~0.17 GB instead of ~84 GB
+for full-FT. "Cheap" = few trainable params, not small forward pass.
 
 **Q: Where does the image live in the sequence, and does it matter?**
 — Convention: front. It matters because (a) causal attention lets the answer
