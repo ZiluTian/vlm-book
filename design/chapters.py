@@ -3,6 +3,8 @@ import re
 
 
 def on_page_markdown(markdown, page, **kwargs):
+    if page.file.src_uri.endswith('.md'):
+        markdown = re.sub(r'(?m)^# .+$', lambda m: m[0] + '\n\n' + '<a rel="author" href="/vlm-book/author.html" style="display:inline-flex;align-items:center;gap:10px;margin:8px 0 16px;font:600 15px/1.4 system-ui;letter-spacing:0;text-transform:none;color:inherit;text-decoration:none"><span aria-hidden="true" style="display:inline-grid;place-items:center;border:1.5px solid currentColor;border-radius:7px;width:27px;height:27px;font: bold 14px/1 monospace;letter-spacing:-1px;transform:rotate(-6deg)">ZT</span>Zilu Tian</a>' + '\n', markdown, count=1)
     if not re.match(r'ch\d{2}-', page.file.src_uri):
         return markdown
 
