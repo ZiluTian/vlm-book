@@ -15,3 +15,14 @@
 .md-typeset .admonition,.md-typeset details {font-size:.76rem;border-radius:.22rem}
 .md-typeset pre>code {border-inline-start:3px solid var(--guide-rule);border-radius:.22rem}
 .md-typeset table:not([class]) th {background:#183e48;color:white}
+
+.md-header .md-header__source { display:block; width:auto; margin-right:.7rem; }
+.md-header .md-source__icon, .md-header .md-source__facts { display:none; }
+.md-header .md-source__repository { display:block; padding:0; margin:0; font:14px/1.6 system-ui; white-space:nowrap; }
+.md-header .md-source { display:block; width:auto; }
+@media(max-width:850px){
+  .md-header__inner { flex-wrap:wrap; }
+  .md-header .md-header__source { flex:0 0 100%; margin:0; text-align:center; padding-bottom:.3rem; }
+  .md-header .md-source__repository { text-align:center; }
+  html {scroll-padding-top:84px}
+}
