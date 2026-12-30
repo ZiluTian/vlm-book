@@ -3,7 +3,7 @@ site_name: From BEV to Tokens — The VLM Handbook for the CV Engineer
 site_description: >-
   A bite-size, pseudocode-driven book on vision-language models for experienced
   CV/BEV engineers, built for technical interview prep.
-repo_name: github / ZiluTian/vlm-book
+repo_name: github / ZiluTian / vlm-book
 repo_url: https://github.com/ZiluTian/vlm-book
 docs_dir: docs
 site_url: https://zilutian.github.io/vlm-book/
